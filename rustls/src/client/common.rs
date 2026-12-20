@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::ResolvesClientCert;
+use super::client_hello::ClientHelloApplicationSettings;
 use crate::log::{debug, trace};
 use crate::msgs::enums::ExtensionType;
 use crate::msgs::handshake::{CertificateChain, DistinguishedName, ProtocolName, ServerExtensions};
@@ -40,6 +41,9 @@ pub(super) struct ClientHelloDetails {
     pub(super) extension_order_seed: u16,
     pub(super) offered_cert_compression: bool,
     pub(super) offered_cipher_suites: Vec<CipherSuite>,
+    /// The ALPS this hello offered, with the client's settings to answer a
+    /// server that accepts it.
+    pub(super) application_settings: Option<ClientHelloApplicationSettings>,
 }
 
 impl ClientHelloDetails {
@@ -50,6 +54,7 @@ impl ClientHelloDetails {
             extension_order_seed,
             offered_cert_compression: false,
             offered_cipher_suites: Vec::new(),
+            application_settings: None,
         }
     }
 
