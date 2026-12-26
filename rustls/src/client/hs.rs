@@ -260,8 +260,8 @@ impl ClientHelloInput {
 
 fn default_supported_versions(
     config: &ClientConfig,
-    forbids_tls12: bool,
     protocol: Protocol,
+    forbids_tls12: bool,
 ) -> SupportedProtocolVersions {
     SupportedProtocolVersions::from_flags(
         config.supports_version(ProtocolVersion::TLSv1_2, protocol) && !forbids_tls12,
@@ -272,11 +272,11 @@ fn default_supported_versions(
 fn planned_supported_versions(
     plan: Option<&ClientHelloPlan>,
     config: &ClientConfig,
-    forbids_tls12: bool,
     protocol: Protocol,
+    forbids_tls12: bool,
 ) -> Result<SupportedProtocolVersions, Error> {
     let Some(versions) = plan.and_then(|plan| plan.supported_versions.as_ref()) else {
-        return Ok(default_supported_versions(config, forbids_tls12, protocol));
+        return Ok(default_supported_versions(config, protocol, forbids_tls12));
     };
 
     for version in versions.as_slice() {
@@ -1038,13 +1038,12 @@ fn emit_client_hello_for_retry(
     // builder semantics.
     let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
 
-    let supported_versions =
-        planned_supported_versions(
-            input.plan.as_ref(),
-            config,
-            forbids_tls12,
-            cx.common.protocol,
-        )?;
+    let supported_versions = planned_supported_versions(
+        input.plan.as_ref(),
+        config,
+        cx.common.protocol,
+        forbids_tls12,
+    )?;
 
     // should be unreachable thanks to config builder
     assert!(supported_versions.any(|_| true));

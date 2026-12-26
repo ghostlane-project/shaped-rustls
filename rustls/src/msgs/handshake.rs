@@ -1102,7 +1102,6 @@ fn insert_positioned_grease(
     grease: &[(usize, ExtensionType, Payload<'static>)],
 ) {
     let real_order = core::mem::take(order);
-    let real_order_len = real_order.len();
     let grease_at = |position: usize| {
         grease
             .iter()
@@ -1110,11 +1109,11 @@ fn insert_positioned_grease(
             .map(|(_, extension, _)| *extension)
     };
 
-    for (position, extension) in real_order.into_iter().enumerate() {
+    for (position, extension) in real_order.iter().enumerate() {
         order.extend(grease_at(position));
-        order.push(extension);
+        order.push(*extension);
     }
-    order.extend(grease_at(real_order_len));
+    order.extend(grease_at(real_order.len()));
 }
 
 impl ClientExtensions<'_> {
