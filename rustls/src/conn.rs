@@ -1,4 +1,6 @@
 use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::mem;
 use core::ops::{Deref, DerefMut, Range};
@@ -14,8 +16,9 @@ use crate::log::trace;
 use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
 use crate::msgs::deframer::handshake::HandshakeDeframer;
+use crate::msgs::fragmenter::MAX_FRAGMENT_LEN;
 use crate::msgs::handshake::Random;
-use crate::msgs::message::{InboundPlainMessage, Message, MessagePayload};
+use crate::msgs::message::{HEADER_SIZE, InboundPlainMessage, Message, MessagePayload};
 use crate::record_layer::Decrypted;
 use crate::suites::ExtractedSecrets;
 use crate::vecbuf::ChunkVecBuffer;
@@ -463,7 +466,70 @@ impl<Data> ConnectionCommon<Data> {
     #[inline]
     pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
         self.core
-            .process_new_packets(&mut self.deframer_buffer, &mut self.sendable_plaintext)
+            .process_new_packets(
+                &mut self.deframer_buffer,
+                &mut self.sendable_plaintext,
+                &mut PlaintextRoom::none(),
+            )
+            .map(|_| {
+                self.core
+                    .common_state
+                    .current_io_state()
+            })
+    }
+
+    /// Processes new packets as [`process_new_packets`] does, and gives the application data they
+    /// bring to `sink`, where [`process_new_packets`] keeps it for [`reader`].
+    ///
+    /// Records are processed while `sink` has room for them. At one it has no room for this
+    /// stops, and returns true: call it again with more room. That record and those behind it stay
+    /// as they were received, so [`read_tls`] is to be called only after this has returned false.
+    ///
+    /// To get on whatever the room, the first record goes to [`reader`] if `sink` cannot take it.
+    /// Nothing overtakes that: until the reader is empty, this stops at the next record.
+    ///
+    /// What came before an error has been given to `sink` when the error is returned.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`process_new_packets`]: Self::process_new_packets
+    /// [`reader`]: Self::reader
+    /// [`read_tls`]: Self::read_tls
+    pub fn process_new_packets_into(
+        &mut self,
+        sink: &mut dyn PlaintextSink,
+    ) -> Result<bool, Error> {
+        self.core.process_new_packets(
+            &mut self.deframer_buffer,
+            &mut self.sendable_plaintext,
+            &mut PlaintextRoom {
+                sink: Some(sink),
+                used: false,
+            },
+        )
+    }
+
+    /// How many bytes to read next to receive `room` bytes of application data, and at least one
+    /// record: what full records with so much in them take, less what is here of them already.
+    ///
+    /// A [`read_tls`] of no more than that brings nothing that
+    /// [`process_new_packets_into`] would have to leave for want of room.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`read_tls`]: Self::read_tls
+    /// [`process_new_packets_into`]: Self::process_new_packets_into
+    pub fn read_len_for(&self, room: usize) -> usize {
+        let received = self.deframer_buffer.filled();
+        let room = Ord::max(room, MAX_FRAGMENT_LEN);
+        let overhead = HEADER_SIZE + self.core.common_state.record_overhead();
+        let records = 1 + (room - 1) / MAX_FRAGMENT_LEN;
+        let full = room + records * overhead;
+        // One that has begun and is longer than that is wanted whole.
+        let begun = record_len(received).unwrap_or(0);
+        Ord::max(full, begun)
+            .saturating_sub(received.len())
+            .max(1)
     }
 
     /// Derives key material from the agreed connection secrets.
@@ -805,6 +871,36 @@ impl<Data> ConnectionCommon<Data> {
         res
     }
 
+    /// Lends the connection a buffer: [`read_tls()`] reads into it until it is taken back.
+    ///
+    /// On its own a connection reads into a buffer no larger than one TLS record, which it
+    /// allocates when data arrives and gives up once all of it is processed. A caller with many
+    /// connections can have one large buffer for the reads of all of them. It lends it before it
+    /// reads from one, and takes it back with [`reclaim_receive_buffer()`] when that one has
+    /// nothing more to read.
+    ///
+    /// The buffer is returned at once if it cannot be used: it is shorter than the largest TLS
+    /// record or than what the connection has received and not processed, or the connection has a
+    /// lent one already.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`read_tls()`]: ConnectionCommon::read_tls
+    /// [`reclaim_receive_buffer()`]: ConnectionCommon::reclaim_receive_buffer
+    pub fn lend_receive_buffer(&mut self, buffer: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.deframer_buffer.lend(buffer)
+    }
+
+    /// Takes back the buffer that was lent with [`lend_receive_buffer()`].
+    ///
+    /// What the connection has received and not processed, part of a record, it keeps in a buffer
+    /// of just that size.
+    ///
+    /// [`lend_receive_buffer()`]: ConnectionCommon::lend_receive_buffer
+    pub fn reclaim_receive_buffer(&mut self) -> Option<Vec<u8>> {
+        self.deframer_buffer.reclaim()
+    }
+
     /// Writes TLS messages to `wr`.
     ///
     /// On success, this function returns `Ok(n)` where `n` is a number of bytes written to `wr`
@@ -884,6 +980,64 @@ impl<T> Deref for UnbufferedConnectionCommon<T> {
     }
 }
 
+/// The length on the wire of the record `buffer` begins with, if its header is all there.
+fn record_len(buffer: &[u8]) -> Option<usize> {
+    match buffer {
+        [_, _, _, high, low, ..] => {
+            Some(HEADER_SIZE + usize::from(u16::from_be_bytes([*high, *low])))
+        }
+        _ => None,
+    }
+}
+
+/// Takes the application data that [`ConnectionCommon::process_new_packets_into()`] decrypts.
+///
+/// This is an addition of the fork: upstream has no such trait.
+pub trait PlaintextSink {
+    /// How many bytes this has room for.
+    fn room(&self) -> usize;
+
+    /// Takes all of `plaintext`, which is no longer than [`room()`](Self::room).
+    fn put(&mut self, plaintext: &[u8]);
+}
+
+/// The sink of one call, if it has one, and whether that has taken anything in it.
+pub(crate) struct PlaintextRoom<'a> {
+    sink: Option<&'a mut dyn PlaintextSink>,
+    used: bool,
+}
+
+impl PlaintextRoom<'_> {
+    pub(crate) fn none() -> Self {
+        Self {
+            sink: None,
+            used: false,
+        }
+    }
+
+    /// Whether a record of `len` bytes has to wait: for the reader, which returns first what it
+    /// has, or for more room in a sink that has taken something.
+    fn is_used_up_before(&self, len: usize, common: &CommonState) -> bool {
+        let Some(sink) = &self.sink else {
+            return false;
+        };
+        let plaintext = len.saturating_sub(HEADER_SIZE + common.record_overhead());
+        !common.received_plaintext.is_empty() || (self.used && plaintext > sink.room())
+    }
+
+    /// Whether the sink had room for `plaintext`, and has taken it.
+    pub(crate) fn put(&mut self, plaintext: &[u8]) -> bool {
+        match &mut self.sink {
+            Some(sink) if plaintext.len() <= sink.room() => {
+                sink.put(plaintext);
+                self.used |= !plaintext.is_empty();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(crate) struct ConnectionCore<Data> {
     pub(crate) state: Result<Box<dyn State<Data>>, Error>,
     pub(crate) data: Data,
@@ -906,11 +1060,14 @@ impl<Data> ConnectionCore<Data> {
         }
     }
 
+    /// Processes what `deframer_buffer` holds. Returns true if it stopped at a record because
+    /// `room` had been used up before it.
     pub(crate) fn process_new_packets(
         &mut self,
         deframer_buffer: &mut DeframerVecBuffer,
         sendable_plaintext: &mut ChunkVecBuffer,
-    ) -> Result<IoState, Error> {
+        room: &mut PlaintextRoom<'_>,
+    ) -> Result<bool, Error> {
         let mut state = match mem::replace(&mut self.state, Err(Error::HandshakeNotComplete)) {
             Ok(state) => state,
             Err(e) => {
@@ -920,8 +1077,19 @@ impl<Data> ConnectionCore<Data> {
         };
 
         let mut buffer_progress = self.hs_deframer.progress();
+        let mut stopped = false;
 
         loop {
+            if !self.hs_deframer.has_message_ready() {
+                let unprocessed = &deframer_buffer.filled()[buffer_progress.processed()..];
+                if record_len(unprocessed).is_some_and(|len| {
+                    len <= unprocessed.len() && room.is_used_up_before(len, &self.common_state)
+                }) {
+                    stopped = true;
+                    break;
+                }
+            }
+
             let res = self.deframe(
                 Some(&*state),
                 deframer_buffer.filled_mut(),
@@ -940,6 +1108,15 @@ impl<Data> ConnectionCore<Data> {
             let Some(msg) = opt_msg else {
                 break;
             };
+
+            if msg.typ == ContentType::ApplicationData
+                && self
+                    .common_state
+                    .put_received_plaintext(msg.payload, room)
+            {
+                deframer_buffer.discard(buffer_progress.take_discard());
+                continue;
+            }
 
             match self.process_msg(msg, state, Some(sendable_plaintext)) {
                 Ok(new) => state = new,
@@ -966,7 +1143,7 @@ impl<Data> ConnectionCore<Data> {
 
         deframer_buffer.discard(buffer_progress.take_discard());
         self.state = Ok(state);
-        Ok(self.common_state.current_io_state())
+        Ok(stopped)
     }
 
     /// Pull a message out of the deframer and send any messages that need to be sent as a result.

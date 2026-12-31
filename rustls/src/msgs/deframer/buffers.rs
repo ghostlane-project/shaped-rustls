@@ -160,45 +160,66 @@ pub(crate) struct DeframerVecBuffer {
 
     /// What size prefix of `buf` is used.
     used: usize,
+
+    /// How much of that prefix has been discarded.
+    ///
+    /// Unlike upstream, which moves the rest to the front whenever a message is done with, this
+    /// leaves it where it is until the next read. One read brings a number of records, and only
+    /// the part of a record it ends with has to move.
+    discarded: usize,
+
+    /// `buf` belongs to the caller, who takes it back: see [`DeframerVecBuffer::lend()`].
+    lent: bool,
 }
 
 impl DeframerVecBuffer {
     /// Discard `taken` bytes from the start of our buffer.
     pub(crate) fn discard(&mut self, taken: usize) {
-        #[allow(clippy::comparison_chain)]
-        if taken < self.used {
+        if taken < self.used - self.discarded {
             /* Before:
-             * +----------+----------+----------+
-             * | taken    | pending  |xxxxxxxxxx|
-             * +----------+----------+----------+
-             * 0          ^ taken    ^ self.used
+             * +-----------+----------+----------+----------+
+             * | discarded | taken    | pending  |xxxxxxxxxx|
+             * +-----------+----------+----------+----------+
+             * 0                                 ^ self.used
              *
              * After:
-             * +----------+----------+----------+
-             * | pending  |xxxxxxxxxxxxxxxxxxxxx|
-             * +----------+----------+----------+
-             * 0          ^ self.used
+             * +----------------------+----------+----------+
+             * | discarded            | pending  |xxxxxxxxxx|
+             * +----------------------+----------+----------+
+             * 0                                 ^ self.used
              */
 
-            self.buf
-                .copy_within(taken..self.used, 0);
-            self.used -= taken;
-        } else if taken >= self.used {
+            self.discarded += taken;
+        } else {
             self.used = 0;
+            self.discarded = 0;
             // Unlike upstream, which shrinks an empty buffer to 4k only at the next `read()`, give
             // the allocation back as soon as nothing is buffered: a connection that reads no more
             // (an idle one, or one whose reads now bypass rustls) would otherwise keep a full
             // record's buffer, 18 KB, for good. The next read starts from a small buffer again.
-            self.buf = Vec::new();
+            if !self.lent {
+                self.buf = Vec::new();
+            }
+        }
+    }
+
+    /// Moves what is pending to the front of the buffer.
+    #[cfg(feature = "std")]
+    fn compact(&mut self) {
+        if self.discarded > 0 {
+            self.buf
+                .copy_within(self.discarded..self.used, 0);
+            self.used -= self.discarded;
+            self.discarded = 0;
         }
     }
 
     pub(crate) fn filled_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.used]
+        &mut self.buf[self.discarded..self.used]
     }
 
     pub(crate) fn filled(&self) -> &[u8] {
-        &self.buf[..self.used]
+        &self.buf[self.discarded..self.used]
     }
 
     /// Bytes the buffer holds allocated, used or not.
@@ -210,6 +231,34 @@ impl DeframerVecBuffer {
 
 #[cfg(feature = "std")]
 impl DeframerVecBuffer {
+    /// Reads go into `buf` from here on, until [`Self::reclaim()`] hands it back.
+    ///
+    /// It comes back at once if it has no room for the largest record, or for what is pending, or
+    /// if another one is lent already.
+    pub(crate) fn lend(&mut self, mut buf: Vec<u8>) -> Result<(), Vec<u8>> {
+        let pending = self.filled();
+        if self.lent || buf.len() < Ord::max(MAX_WIRE_SIZE, pending.len()) {
+            return Err(buf);
+        }
+        buf[..pending.len()].copy_from_slice(pending);
+        self.used = pending.len();
+        self.discarded = 0;
+        self.buf = buf;
+        self.lent = true;
+        Ok(())
+    }
+
+    /// The buffer that was lent. What is pending in it is kept in one of just its size.
+    pub(crate) fn reclaim(&mut self) -> Option<Vec<u8>> {
+        if !mem::take(&mut self.lent) {
+            return None;
+        }
+        let pending = self.filled().to_vec();
+        self.used = pending.len();
+        self.discarded = 0;
+        Some(mem::replace(&mut self.buf, pending))
+    }
+
     /// Read some bytes from `rd`, and add them to the buffer.
     pub(crate) fn read(&mut self, rd: &mut dyn io::Read, in_handshake: bool) -> io::Result<usize> {
         if let Err(err) = self.prepare_read(in_handshake) {
@@ -227,6 +276,8 @@ impl DeframerVecBuffer {
 
     /// Resize the internal `buf` if necessary for reading more bytes.
     fn prepare_read(&mut self, is_joining_hs: bool) -> Result<(), &'static str> {
+        self.compact();
+
         /// TLS allows for handshake messages of up to 16MB.  We
         /// restrict that to 64KB to limit potential for denial-of-
         /// service.
@@ -243,6 +294,11 @@ impl DeframerVecBuffer {
             true => MAX_HANDSHAKE_SIZE as usize,
             false => MAX_WIRE_SIZE,
         };
+
+        // A buffer the caller lent is used as it is: it has room for any record.
+        if self.lent && self.used < self.buf.len() {
+            return Ok(());
+        }
 
         if self.used >= allow_max {
             return Err("message buffer full");
@@ -283,7 +339,11 @@ impl DeframerVecBuffer {
         }
         self.buf[start..end].copy_from_slice(bytes);
         self.used += len;
-        Range { start, end }
+        // Counted from the first byte that is pending, as in `filled()`.
+        Range {
+            start: start - self.discarded,
+            end: end - self.discarded,
+        }
     }
 }
 
@@ -409,6 +469,39 @@ mod tests {
         assert_eq!(buf.filled().len(), MAX_WIRE_SIZE);
         buf.discard(largest.len());
         assert_eq!(buf.capacity(), 0);
+    }
+
+    #[test]
+    fn what_is_left_moves_once_a_read_and_not_once_a_record() {
+        let mut buf = DeframerVecBuffer::default();
+        let three = [record(3_000), record(5_000), record(400)].concat();
+        read_in_pieces(&mut buf, &three, &[usize::MAX]);
+        let front = buf.filled().as_ptr();
+
+        buf.discard(3_005);
+        assert_eq!(buf.filled(), &three[3_005..]);
+        assert_eq!(buf.filled().as_ptr(), front.wrapping_add(3_005));
+        buf.discard(5_005);
+        assert_eq!(buf.filled(), &three[8_010..]);
+        assert_eq!(buf.filled_mut(), &three[8_010..]);
+        assert_eq!(buf.filled().as_ptr(), front.wrapping_add(8_010));
+
+        // The next read finds the whole buffer behind it.
+        let mut more = &[7u8; MAX_WIRE_SIZE][..];
+        buf.read(&mut more, false).unwrap();
+        assert_eq!(buf.filled()[..405], three[8_010..]);
+        assert_eq!(buf.filled().as_ptr(), buf.buf.as_ptr());
+    }
+
+    #[test]
+    fn what_is_appended_is_counted_from_what_is_pending() {
+        let mut buf = DeframerVecBuffer::default();
+        assert_eq!(buf.extend(b"first"), 0..5);
+        assert_eq!(buf.extend(b"second"), 5..11);
+        buf.discard(5);
+        assert_eq!(buf.extend(b"third"), 6..11);
+        assert_eq!(&buf.filled()[6..11], b"third");
+        assert_eq!(buf.filled(), b"secondthird");
     }
 
     #[test]

@@ -26,7 +26,7 @@ mod connection {
     use super::{DirectionalKeys, KeyChange, Version};
     use crate::client::{ClientConfig, ClientConnectionData};
     use crate::common_state::{CommonState, DEFAULT_BUFFER_LIMIT, Protocol};
-    use crate::conn::{ConnectionCore, SideData};
+    use crate::conn::{ConnectionCore, PlaintextRoom, SideData};
     use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
     use crate::error::Error;
     use crate::msgs::base::Payload;
@@ -418,8 +418,11 @@ mod connection {
                 .hs_deframer
                 .coalesce(self.deframer_buffer.filled_mut())?;
 
-            self.core
-                .process_new_packets(&mut self.deframer_buffer, &mut self.sendable_plaintext)?;
+            self.core.process_new_packets(
+                &mut self.deframer_buffer,
+                &mut self.sendable_plaintext,
+                &mut PlaintextRoom::none(),
+            )?;
 
             Ok(())
         }

@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use pki_types::CertificateDer;
 
+use crate::conn::PlaintextRoom;
 use crate::conn::kernel::KernelState;
 use crate::crypto::SupportedKxGroup;
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
@@ -549,6 +550,41 @@ impl CommonState {
         } else {
             self.send_msg_encrypt(m.into());
         }
+    }
+
+    /// How much longer a record of application data is than its plaintext, beside its header: the
+    /// tag of its AEAD, and in TLS 1.3 the type of what is in it, or in TLS 1.2 the part of the
+    /// nonce that goes with it.
+    pub(crate) fn record_overhead(&self) -> usize {
+        const TAG_LEN: usize = 16;
+
+        TAG_LEN
+            + match self.suite {
+                Some(SupportedCipherSuite::Tls13(_)) => 1,
+                #[cfg(feature = "tls12")]
+                Some(SupportedCipherSuite::Tls12(suite)) => {
+                    suite
+                        .aead_alg
+                        .key_block_shape()
+                        .explicit_nonce_len
+                }
+                None => 0,
+            }
+    }
+
+    /// Gives application data to the caller's sink, if that has room for it and nothing received
+    /// before it waits to be read. The state would do [`Self::take_received_plaintext()`] with it
+    /// and nothing else, in either version once the handshake is over.
+    pub(crate) fn put_received_plaintext(
+        &mut self,
+        bytes: &[u8],
+        room: &mut PlaintextRoom<'_>,
+    ) -> bool {
+        if self.is_handshaking() || !self.received_plaintext.is_empty() || !room.put(bytes) {
+            return false;
+        }
+        self.temper_counters.received_app_data();
+        true
     }
 
     pub(crate) fn take_received_plaintext(&mut self, bytes: Payload<'_>) {
