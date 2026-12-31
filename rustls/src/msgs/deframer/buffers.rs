@@ -220,6 +220,7 @@ impl DeframerVecBuffer {
     }
 
     /// The plaintext that was kept and has not been taken.
+    #[cfg(feature = "std")]
     pub(crate) fn opened(&self) -> &[u8] {
         &self.buf[self.opened.clone()]
     }
