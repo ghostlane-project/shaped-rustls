@@ -4,7 +4,7 @@ use super::ring_like::hkdf::KeyType;
 use super::ring_like::{aead, hkdf, hmac};
 use crate::crypto;
 use crate::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, Iv, MessageDecrypter, MessageEncrypter, Nonce,
+    AeadKey, InboundOpaqueMessage, Iv, MessageDecrypter, MessageEncrypter, Nonce, TAG_LEN,
     Tls13AeadAlgorithm, UnsupportedOperationError, make_tls13_aad,
 };
 use crate::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError};
@@ -229,6 +229,20 @@ impl MessageEncrypter for Tls13MessageEncrypter {
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
         payload_len + 1 + self.enc_key.algorithm().tag_len()
+    }
+
+    fn encrypts_in_place(&self) -> bool {
+        true
+    }
+
+    fn encrypt_in_place(&mut self, content: &mut [u8], seq: u64) -> Result<[u8; TAG_LEN], Error> {
+        let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
+        let aad = aead::Aad::from(make_tls13_aad(content.len() + TAG_LEN));
+        self.enc_key
+            .seal_in_place_separate_tag(nonce, aad, content)
+            .ok()
+            .and_then(|tag| tag.as_ref().try_into().ok())
+            .ok_or(Error::EncryptError)
     }
 }
 

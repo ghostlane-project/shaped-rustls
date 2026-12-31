@@ -29,6 +29,8 @@ pub(crate) mod unbuffered;
 
 #[cfg(all(test, feature = "std"))]
 mod deframer_test;
+#[cfg(all(test, feature = "std"))]
+mod in_place_test;
 
 #[cfg(feature = "std")]
 mod connection {
@@ -958,6 +960,42 @@ impl<Data> ConnectionCommon<Data> {
     pub fn reclaim_receive_buffer(&mut self) -> Option<Vec<u8>> {
         self.leave_opened_to_reader();
         self.deframer_buffer.reclaim()
+    }
+
+    /// Encrypts application data where the caller has it, and writes its records to `wr`.
+    ///
+    /// The data is `buffer[..len]`. This comes to what writing it to the [`writer()`] and one
+    /// [`write_tls()`] do, without the copy of the data that the writer takes: `wr` gets one
+    /// vectored write of what was encrypted in `buffer`, with the header of each record and its
+    /// end in between.
+    ///
+    /// Returns how much of the data was taken. `buffer` does not hold that any more, and is free
+    /// for something else: the connection keeps a copy of what `wr` did not take of its records,
+    /// for [`write_tls()`].
+    ///
+    /// Returns zero where this cannot be done, with `buffer` as it was. The data is for the
+    /// [`writer()`] then: before the handshake is over, while the connection has something to
+    /// write already, in TLS1.2, and when the key is to be replaced soon.
+    ///
+    /// A record needs a byte behind its data for a moment. Where `buffer` ends with the data its
+    /// last record is not taken. Neither are more than 16 at once.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`writer()`]: Self::writer
+    /// [`write_tls()`]: Self::write_tls
+    pub fn write_in_place(
+        &mut self,
+        buffer: &mut [u8],
+        len: usize,
+        wr: &mut dyn io::Write,
+    ) -> Result<usize, io::Error> {
+        if !self.sendable_plaintext.is_empty() {
+            return Ok(0);
+        }
+        self.core
+            .common_state
+            .write_in_place(buffer, len, wr)
     }
 
     /// Writes TLS messages to `wr`.
