@@ -572,19 +572,22 @@ impl CommonState {
             }
     }
 
-    /// Gives application data to the caller's sink, if that has room for it and nothing received
-    /// before it waits to be read. The state would do [`Self::take_received_plaintext()`] with it
-    /// and nothing else, in either version once the handshake is over.
-    pub(crate) fn put_received_plaintext(
+    /// Gives application data to the caller's sink, as much as that has room for, and returns the
+    /// rest. The state would do [`Self::take_received_plaintext()`] with it and nothing else, in
+    /// either version once the handshake is over.
+    ///
+    /// `None` leaves it to the state: there is no sink, or something received before is not in it.
+    pub(crate) fn put_received_plaintext<'a>(
         &mut self,
-        bytes: &[u8],
+        bytes: &'a [u8],
         room: &mut PlaintextRoom<'_>,
-    ) -> bool {
-        if self.is_handshaking() || !self.received_plaintext.is_empty() || !room.put(bytes) {
-            return false;
+    ) -> Option<&'a [u8]> {
+        if self.is_handshaking() || !self.received_plaintext.is_empty() {
+            return None;
         }
+        let taken = room.put(bytes)?;
         self.temper_counters.received_app_data();
-        true
+        Some(&bytes[taken..])
     }
 
     pub(crate) fn take_received_plaintext(&mut self, bytes: Payload<'_>) {

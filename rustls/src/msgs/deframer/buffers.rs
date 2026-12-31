@@ -168,6 +168,10 @@ pub(crate) struct DeframerVecBuffer {
     /// the part of a record it ends with has to move.
     discarded: usize,
 
+    /// Where in the discarded part of `buf` the plaintext of a record is that has not been taken
+    /// yet: see [`DeframerVecBuffer::keep_opened()`].
+    opened: Range<usize>,
+
     /// `buf` belongs to the caller, who takes it back: see [`DeframerVecBuffer::lend()`].
     lent: bool,
 }
@@ -175,7 +179,7 @@ pub(crate) struct DeframerVecBuffer {
 impl DeframerVecBuffer {
     /// Discard `taken` bytes from the start of our buffer.
     pub(crate) fn discard(&mut self, taken: usize) {
-        if taken < self.used - self.discarded {
+        if taken < self.used - self.discarded || !self.opened.is_empty() {
             /* Before:
              * +-----------+----------+----------+----------+
              * | discarded | taken    | pending  |xxxxxxxxxx|
@@ -203,9 +207,39 @@ impl DeframerVecBuffer {
         }
     }
 
+    /// Keeps plaintext where it was decrypted when the record around it is discarded. `range` is
+    /// counted as in [`Self::filled()`].
+    ///
+    /// The buffer is not read into until all of it has been taken.
+    pub(crate) fn keep_opened(&mut self, range: Range<usize>) {
+        debug_assert!(self.opened.is_empty());
+        self.opened = Range {
+            start: self.discarded + range.start,
+            end: self.discarded + range.end,
+        };
+    }
+
+    /// The plaintext that was kept and has not been taken.
+    pub(crate) fn opened(&self) -> &[u8] {
+        &self.buf[self.opened.clone()]
+    }
+
+    /// Discards the first `taken` bytes of the plaintext that was kept.
+    #[cfg(feature = "std")]
+    pub(crate) fn take_opened(&mut self, taken: usize) {
+        debug_assert!(taken <= self.opened.len());
+        self.opened.start += taken;
+        if self.opened.is_empty() {
+            self.opened = 0..0;
+            // What was behind it may all be gone, too.
+            self.discard(0);
+        }
+    }
+
     /// Moves what is pending to the front of the buffer.
     #[cfg(feature = "std")]
     fn compact(&mut self) {
+        debug_assert!(self.opened.is_empty());
         if self.discarded > 0 {
             self.buf
                 .copy_within(self.discarded..self.used, 0);
@@ -236,6 +270,7 @@ impl DeframerVecBuffer {
     /// It comes back at once if it has no room for the largest record, or for what is pending, or
     /// if another one is lent already.
     pub(crate) fn lend(&mut self, mut buf: Vec<u8>) -> Result<(), Vec<u8>> {
+        debug_assert!(self.opened.is_empty());
         let pending = self.filled();
         if self.lent || buf.len() < Ord::max(MAX_WIRE_SIZE, pending.len()) {
             return Err(buf);
@@ -250,6 +285,7 @@ impl DeframerVecBuffer {
 
     /// The buffer that was lent. What is pending in it is kept in one of just its size.
     pub(crate) fn reclaim(&mut self) -> Option<Vec<u8>> {
+        debug_assert!(self.opened.is_empty());
         if !mem::take(&mut self.lent) {
             return None;
         }
@@ -491,6 +527,32 @@ mod tests {
         buf.read(&mut more, false).unwrap();
         assert_eq!(buf.filled()[..405], three[8_010..]);
         assert_eq!(buf.filled().as_ptr(), buf.buf.as_ptr());
+    }
+
+    #[test]
+    fn opened_plaintext_stays_where_it_is_until_it_is_taken() {
+        // With another record behind it, and as the last thing there is.
+        for behind in [0, 70] {
+            let mut buf = DeframerVecBuffer::default();
+            let behind = &[8; 70][..behind];
+            let wire = [&record(20)[..], &[7; 100], behind].concat();
+            read_in_pieces(&mut buf, &wire, &[usize::MAX]);
+            buf.discard(25);
+            let address = buf.filled().as_ptr();
+            buf.keep_opened(10..90);
+            buf.discard(100);
+            assert_eq!(buf.filled(), behind);
+            assert_eq!(buf.opened(), [7; 80]);
+            assert_eq!(buf.opened().as_ptr(), address.wrapping_add(10));
+
+            buf.take_opened(30);
+            assert_eq!(buf.opened().as_ptr(), address.wrapping_add(40));
+            assert_eq!(buf.opened().len(), 50);
+            buf.take_opened(50);
+            assert!(buf.opened().is_empty());
+            assert_eq!(buf.filled(), behind);
+            assert_eq!(buf.capacity() == 0, behind.is_empty());
+        }
     }
 
     #[test]

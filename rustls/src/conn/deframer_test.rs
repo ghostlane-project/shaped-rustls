@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_the_sink_has_no_room_for_waits_unless_it_is_the_first() {
+    fn a_record_the_sink_has_no_room_for_waits_behind_others_and_comes_in_parts_as_the_first() {
         for version in versions() {
             let (mut client, mut server) = handshake(version);
             let mut wire = Vec::new();
@@ -159,39 +159,105 @@ mod tests {
             assert_eq!(sink.data.len(), 900, "{version:?}");
             assert!(client.received_plaintext.is_empty(), "{version:?}");
 
-            // One byte less than the third needs. The reader has it, and the fourth waits.
-            let mut sink = Sink::with_room(599);
-            assert_eq!(client.process_new_packets_into(&mut sink), Ok(true));
-            assert!(sink.data.is_empty(), "{version:?}");
-            assert_eq!(read_out(&mut client), [600u16 as u8; 600]);
+            // With no room nothing happens.
+            let left = client.received_len();
+            assert_eq!(
+                client.process_new_packets_into(&mut Sink::with_room(0)),
+                Ok(true)
+            );
+            assert_eq!(client.received_len(), left);
+
+            // The third comes in parts, from where it lies: nothing is kept for the reader. The
+            // rest of it makes no room for the fourth.
+            let address = client.deframer_buffer.filled().as_ptr();
+            for (room, part) in [(250, 250), (349, 349), (700, 1)] {
+                let mut sink = Sink::with_room(room);
+                assert_eq!(client.process_new_packets_into(&mut sink), Ok(true));
+                assert_eq!(sink.data, vec![600u16 as u8; part], "{version:?}");
+                assert!(client.received_plaintext.is_empty(), "{version:?}");
+            }
+            assert!(client.deframer_buffer.filled().as_ptr() > address);
 
             let mut sink = Sink::with_room(700);
             assert_eq!(client.process_new_packets_into(&mut sink), Ok(false));
             assert_eq!(sink.data, [700u16 as u8; 700], "{version:?}");
+            assert_eq!(client.received_len(), 0);
+            assert_eq!(client.deframer_buffer.capacity(), 0, "{version:?}");
         }
     }
 
+    /// What a sink left of a record is neither lost nor overtaken, whatever is called next.
     #[test]
-    fn a_sink_does_not_overtake_the_reader() {
+    fn what_a_sink_left_comes_first_whoever_takes_it() {
+        type Between = fn(&mut ClientConnection);
+        let between: [Between; 6] = [
+            |_| {},
+            |client| {
+                client.process_new_packets().unwrap();
+            },
+            |client| {
+                client.reader();
+            },
+            |client| {
+                let error = client
+                    .read_tls(&mut WouldBlock)
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            },
+            |client| {
+                client.reclaim_receive_buffer().unwrap();
+            },
+            |client| {
+                client.reclaim_receive_buffer().unwrap();
+                client
+                    .lend_receive_buffer(vec![0; 64 * 1024])
+                    .unwrap();
+            },
+        ];
         for version in versions() {
-            let (mut client, mut server) = handshake(version);
-            let mut wire = Vec::new();
-            for data in [&b"for the reader"[..], b"and for the sink"] {
-                server.writer().write_all(data).unwrap();
-                wire.extend(send(&mut server));
-            }
-            client.read_tls(&mut &wire[..]).unwrap();
+            for (i, between) in between.iter().enumerate() {
+                let (mut client, mut server) = handshake(version);
+                let mut wire = Vec::new();
+                for data in [&b"first, "[..], b"second, ", b"third"] {
+                    server.writer().write_all(data).unwrap();
+                    wire.extend(send(&mut server));
+                }
+                client
+                    .lend_receive_buffer(vec![0; 64 * 1024])
+                    .unwrap();
+                client.read_tls(&mut &wire[..]).unwrap();
+                let mut received = Vec::new();
+                let mut sink = Sink::with_room(3);
+                assert_eq!(client.process_new_packets_into(&mut sink), Ok(true));
+                received.extend(sink.data);
+                assert_eq!(received, b"fir", "{version:?} {i}");
 
-            assert_eq!(
-                client.process_new_packets_into(&mut Sink::with_room(5)),
-                Ok(true)
-            );
-            let mut sink = Sink::with_room(usize::MAX);
-            assert_eq!(client.process_new_packets_into(&mut sink), Ok(true));
-            assert!(sink.data.is_empty(), "{version:?}");
-            assert_eq!(read_out(&mut client), b"for the reader", "{version:?}");
-            assert_eq!(client.process_new_packets_into(&mut sink), Ok(false));
-            assert_eq!(sink.data, b"and for the sink", "{version:?}");
+                between(&mut client);
+                let mut sink = Sink::with_room(2);
+                assert_eq!(client.process_new_packets_into(&mut sink), Ok(true));
+                received.extend(sink.data);
+                assert_eq!(received, b"first", "{version:?} {i}");
+
+                // The reader has the rest, and the sink what comes behind that.
+                let mut rest = [0; 2];
+                client
+                    .reader()
+                    .read_exact(&mut rest)
+                    .unwrap();
+                received.extend(rest);
+                loop {
+                    let mut sink = Sink::with_room(usize::MAX);
+                    let stopped = client
+                        .process_new_packets_into(&mut sink)
+                        .unwrap();
+                    received.extend(sink.data);
+                    received.extend(read_out(&mut client));
+                    if !stopped {
+                        break;
+                    }
+                }
+                assert_eq!(received, b"first, second, third", "{version:?} {i}");
+            }
         }
     }
 
@@ -462,12 +528,18 @@ mod tests {
                 .process_new_packets_into(&mut sink)
                 .unwrap();
             assert!(sink.data.len() <= room);
+            assert!(client.received_plaintext.is_empty());
             received.extend(sink.data);
-            received.extend(read_out(&mut client));
             if stopped {
                 assert!(reads.is_some() || room < FULL_RECORD, "{version:?} {room}");
                 continue;
             }
+            assert!(
+                client
+                    .deframer_buffer
+                    .opened()
+                    .is_empty()
+            );
             if unread.is_empty() {
                 break;
             }

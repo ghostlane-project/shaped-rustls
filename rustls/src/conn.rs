@@ -465,6 +465,8 @@ impl<Data> ConnectionCommon<Data> {
     /// [`process_new_packets`]: Connection::process_new_packets
     #[inline]
     pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
+        #[cfg(feature = "std")]
+        self.leave_opened_to_reader();
         self.core
             .process_new_packets(
                 &mut self.deframer_buffer,
@@ -476,60 +478,6 @@ impl<Data> ConnectionCommon<Data> {
                     .common_state
                     .current_io_state()
             })
-    }
-
-    /// Processes new packets as [`process_new_packets`] does, and gives the application data they
-    /// bring to `sink`, where [`process_new_packets`] keeps it for [`reader`].
-    ///
-    /// Records are processed while `sink` has room for them. At one it has no room for this
-    /// stops, and returns true: call it again with more room. That record and those behind it stay
-    /// as they were received, so [`read_tls`] is to be called only after this has returned false.
-    ///
-    /// To get on whatever the room, the first record goes to [`reader`] if `sink` cannot take it.
-    /// Nothing overtakes that: until the reader is empty, this stops at the next record.
-    ///
-    /// What came before an error has been given to `sink` when the error is returned.
-    ///
-    /// This is an addition of the fork: upstream has no such function.
-    ///
-    /// [`process_new_packets`]: Self::process_new_packets
-    /// [`reader`]: Self::reader
-    /// [`read_tls`]: Self::read_tls
-    pub fn process_new_packets_into(
-        &mut self,
-        sink: &mut dyn PlaintextSink,
-    ) -> Result<bool, Error> {
-        self.core.process_new_packets(
-            &mut self.deframer_buffer,
-            &mut self.sendable_plaintext,
-            &mut PlaintextRoom {
-                sink: Some(sink),
-                used: false,
-            },
-        )
-    }
-
-    /// How many bytes to read next to receive `room` bytes of application data, and at least one
-    /// record: what full records with so much in them take, less what is here of them already.
-    ///
-    /// A [`read_tls`] of no more than that brings nothing that
-    /// [`process_new_packets_into`] would have to leave for want of room.
-    ///
-    /// This is an addition of the fork: upstream has no such function.
-    ///
-    /// [`read_tls`]: Self::read_tls
-    /// [`process_new_packets_into`]: Self::process_new_packets_into
-    pub fn read_len_for(&self, room: usize) -> usize {
-        let received = self.deframer_buffer.filled();
-        let room = Ord::max(room, MAX_FRAGMENT_LEN);
-        let overhead = HEADER_SIZE + self.core.common_state.record_overhead();
-        let records = 1 + (room - 1) / MAX_FRAGMENT_LEN;
-        let full = room + records * overhead;
-        // One that has begun and is longer than that is wanted whole.
-        let begun = record_len(received).unwrap_or(0);
-        Ord::max(full, begun)
-            .saturating_sub(received.len())
-            .max(1)
     }
 
     /// Derives key material from the agreed connection secrets.
@@ -649,6 +597,7 @@ impl<Data> ConnectionCommon<Data> {
 impl<Data> ConnectionCommon<Data> {
     /// Returns an object that allows reading plaintext.
     pub fn reader(&mut self) -> Reader<'_> {
+        self.leave_opened_to_reader();
         let common = &mut self.core.common_state;
         Reader {
             received_plaintext: &mut common.received_plaintext,
@@ -851,6 +800,7 @@ impl<Data> ConnectionCommon<Data> {
     /// [`process_new_packets()`]: ConnectionCommon::process_new_packets
     /// [`reader()`]: ConnectionCommon::reader
     pub fn read_tls(&mut self, rd: &mut dyn io::Read) -> Result<usize, io::Error> {
+        self.leave_opened_to_reader();
         if self.received_plaintext.is_full() {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -871,6 +821,112 @@ impl<Data> ConnectionCommon<Data> {
         res
     }
 
+    /// Processes new packets as [`process_new_packets()`] does, and gives `sink` the application
+    /// data that was received, where [`process_new_packets()`] keeps it for the [`reader()`].
+    ///
+    /// Returns true if some of it waits for room: call it again with more, and only once it has
+    /// returned false call [`read_tls()`].
+    ///
+    /// Records are processed while `sink` has room for what is in them, and those behind stay as
+    /// they were received. Only of the first that has something for it `sink` may get a part,
+    /// if it has no room for all. The rest stays where it was decrypted, and comes first next time.
+    /// So it costs nothing to take a record in several parts.
+    ///
+    /// What was received before an error has been given to `sink` when the error is returned.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`process_new_packets()`]: Self::process_new_packets
+    /// [`reader()`]: Self::reader
+    /// [`read_tls()`]: Self::read_tls
+    pub fn process_new_packets_into(
+        &mut self,
+        sink: &mut dyn PlaintextSink,
+    ) -> Result<bool, Error> {
+        let mut room = PlaintextRoom {
+            sink: Some(sink),
+            used: false,
+        };
+
+        // What came with the end of the handshake is where the reader has it.
+        let received = &mut self
+            .core
+            .common_state
+            .received_plaintext;
+        while let Some(chunk) = received.chunk() {
+            match room.put(chunk) {
+                None | Some(0) => return Ok(true),
+                Some(taken) => received.consume_first_chunk(taken),
+            }
+        }
+
+        let opened = self.deframer_buffer.opened();
+        if !opened.is_empty() {
+            let taken = room.put(opened).unwrap_or_default();
+            let all = taken == opened.len();
+            self.deframer_buffer.take_opened(taken);
+            if !all {
+                return Ok(true);
+            }
+        }
+
+        self.core.process_new_packets(
+            &mut self.deframer_buffer,
+            &mut self.sendable_plaintext,
+            &mut room,
+        )
+    }
+
+    /// Moves what a sink left of a record to where the [`reader()`](Self::reader) has it, before
+    /// anything else is done with the buffer it is in.
+    fn leave_opened_to_reader(&mut self) {
+        let opened = self.deframer_buffer.opened();
+        if opened.is_empty() {
+            return;
+        }
+        let opened = opened.to_vec();
+        self.deframer_buffer
+            .take_opened(opened.len());
+        self.received_plaintext.append(opened);
+    }
+
+    /// How many bytes the connection has received and not given to anyone: what a sink left of a
+    /// record, and records and the part of one that are to be processed.
+    ///
+    /// [`reclaim_receive_buffer()`] copies that much. If it is a lot, and the next
+    /// [`process_new_packets_into()`] comes soon, leave the connection its buffer until then.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`process_new_packets_into()`]: Self::process_new_packets_into
+    /// [`reclaim_receive_buffer()`]: Self::reclaim_receive_buffer
+    pub fn received_len(&self) -> usize {
+        self.deframer_buffer.opened().len() + self.deframer_buffer.filled().len()
+    }
+
+    /// How many bytes to read next to receive `room` bytes of application data, and at least one
+    /// record: what full records with so much in them take, less what is here of them already.
+    ///
+    /// A [`read_tls()`] of no more than that brings no record that [`process_new_packets_into()`]
+    /// would have to leave for want of room.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    ///
+    /// [`read_tls()`]: Self::read_tls
+    /// [`process_new_packets_into()`]: Self::process_new_packets_into
+    pub fn read_len_for(&self, room: usize) -> usize {
+        let received = self.deframer_buffer.filled();
+        let room = Ord::max(room, MAX_FRAGMENT_LEN);
+        let overhead = HEADER_SIZE + self.core.common_state.record_overhead();
+        let records = 1 + (room - 1) / MAX_FRAGMENT_LEN;
+        let full = room + records * overhead;
+        // One that has begun and is longer than that is wanted whole.
+        let begun = record_len(received).unwrap_or(0);
+        Ord::max(full, begun)
+            .saturating_sub(received.len())
+            .max(1)
+    }
+
     /// Lends the connection a buffer: [`read_tls()`] reads into it until it is taken back.
     ///
     /// On its own a connection reads into a buffer no larger than one TLS record, which it
@@ -888,16 +944,19 @@ impl<Data> ConnectionCommon<Data> {
     /// [`read_tls()`]: ConnectionCommon::read_tls
     /// [`reclaim_receive_buffer()`]: ConnectionCommon::reclaim_receive_buffer
     pub fn lend_receive_buffer(&mut self, buffer: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.leave_opened_to_reader();
         self.deframer_buffer.lend(buffer)
     }
 
     /// Takes back the buffer that was lent with [`lend_receive_buffer()`].
     ///
-    /// What the connection has received and not processed, part of a record, it keeps in a buffer
-    /// of just that size.
+    /// What the connection has received and nobody has taken, usually part of a record, it copies
+    /// into buffers of just that size: see [`received_len()`].
     ///
     /// [`lend_receive_buffer()`]: ConnectionCommon::lend_receive_buffer
+    /// [`received_len()`]: ConnectionCommon::received_len
     pub fn reclaim_receive_buffer(&mut self) -> Option<Vec<u8>> {
+        self.leave_opened_to_reader();
         self.deframer_buffer.reclaim()
     }
 
@@ -994,7 +1053,7 @@ fn record_len(buffer: &[u8]) -> Option<usize> {
 ///
 /// This is an addition of the fork: upstream has no such trait.
 pub trait PlaintextSink {
-    /// How many bytes this has room for.
+    /// How many bytes this has room for. With none at all nothing is processed.
     fn room(&self) -> usize;
 
     /// Takes all of `plaintext`, which is no longer than [`room()`](Self::room).
@@ -1015,26 +1074,27 @@ impl PlaintextRoom<'_> {
         }
     }
 
-    /// Whether a record of `len` bytes has to wait: for the reader, which returns first what it
-    /// has, or for more room in a sink that has taken something.
+    /// Whether a record of `len` bytes has to wait for room: it would not get all it needs behind
+    /// others, or none at all, or something received before it has not found any.
     fn is_used_up_before(&self, len: usize, common: &CommonState) -> bool {
         let Some(sink) = &self.sink else {
             return false;
         };
+        let room = sink.room();
         let plaintext = len.saturating_sub(HEADER_SIZE + common.record_overhead());
-        !common.received_plaintext.is_empty() || (self.used && plaintext > sink.room())
+        room == 0 || (self.used && plaintext > room) || !common.received_plaintext.is_empty()
     }
 
-    /// Whether the sink had room for `plaintext`, and has taken it.
-    pub(crate) fn put(&mut self, plaintext: &[u8]) -> bool {
-        match &mut self.sink {
-            Some(sink) if plaintext.len() <= sink.room() => {
-                sink.put(plaintext);
-                self.used |= !plaintext.is_empty();
-                true
-            }
-            _ => false,
+    /// Gives the sink as much of `plaintext` as it has room for, and returns how much that is.
+    /// `None` if there is no sink.
+    pub(crate) fn put(&mut self, plaintext: &[u8]) -> Option<usize> {
+        let sink = self.sink.as_mut()?;
+        let taken = Ord::min(plaintext.len(), sink.room());
+        if taken > 0 {
+            sink.put(&plaintext[..taken]);
+            self.used = true;
         }
+        Some(taken)
     }
 }
 
@@ -1060,8 +1120,8 @@ impl<Data> ConnectionCore<Data> {
         }
     }
 
-    /// Processes what `deframer_buffer` holds. Returns true if it stopped at a record because
-    /// `room` had been used up before it.
+    /// Processes what `deframer_buffer` holds. Returns true if it stopped because `room` was used
+    /// up before a record, or before the end of its plaintext.
     pub(crate) fn process_new_packets(
         &mut self,
         deframer_buffer: &mut DeframerVecBuffer,
@@ -1090,6 +1150,7 @@ impl<Data> ConnectionCore<Data> {
                 }
             }
 
+            let locator = Locator::new(deframer_buffer.filled());
             let res = self.deframe(
                 Some(&*state),
                 deframer_buffer.filled_mut(),
@@ -1109,13 +1170,20 @@ impl<Data> ConnectionCore<Data> {
                 break;
             };
 
-            if msg.typ == ContentType::ApplicationData
-                && self
+            if msg.typ == ContentType::ApplicationData {
+                if let Some(rest) = self
                     .common_state
                     .put_received_plaintext(msg.payload, room)
-            {
-                deframer_buffer.discard(buffer_progress.take_discard());
-                continue;
+                {
+                    let rest = locator.locate(rest);
+                    if !rest.is_empty() {
+                        deframer_buffer.keep_opened(rest);
+                        stopped = true;
+                        break;
+                    }
+                    deframer_buffer.discard(buffer_progress.take_discard());
+                    continue;
+                }
             }
 
             match self.process_msg(msg, state, Some(sendable_plaintext)) {
