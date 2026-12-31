@@ -424,6 +424,10 @@ mod connection {
                 &mut PlaintextRoom::none(),
             )?;
 
+            // What is left is part of a message, if anything.
+            let consumed = self.core.hs_deframer.take_consumed();
+            self.deframer_buffer.discard(consumed);
+
             Ok(())
         }
 

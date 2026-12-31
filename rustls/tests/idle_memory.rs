@@ -16,12 +16,13 @@ use std::io::{self, Read, Write};
 use std::ops::DerefMut;
 use std::sync::Arc;
 
+use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, ConnectionCommon, RootCertStore, ServerConfig,
-    ServerConnection, SideData, SupportedProtocolVersion,
+    ServerConnection, SideData, SupportedProtocolVersion, quic,
 };
 
 #[test]
@@ -84,6 +85,76 @@ fn held_by_idle_client(
     let before = live();
     drop(client);
     (before - live(), certificates)
+}
+
+/// A QUIC server may go on with the handshake's stream for as long as it
+/// likes, and end every piece of it within a message. A client keeps that part
+/// of one, and nothing of those before it.
+#[test]
+fn quic_messages_that_were_read_are_not_kept() {
+    const PART: usize = 10;
+
+    for (name, provider, _) in providers() {
+        let (client, server) = configs(&Arc::new(provider), &rustls::version::TLS13);
+        let mut client = ClientConfig::clone(&client);
+        client.resumption = Resumption::disabled();
+        let mut server = ServerConfig::clone(&server);
+        server.send_tls13_tickets = 2_000;
+
+        let mut client = quic::ClientConnection::new(
+            Arc::new(client),
+            quic::Version::V1,
+            ServerName::try_from("localhost").unwrap(),
+            b"client params".to_vec(),
+        )
+        .unwrap();
+        let mut server = quic::ServerConnection::new(
+            Arc::new(server),
+            quic::Version::V1,
+            b"server params".to_vec(),
+        )
+        .unwrap();
+        for flight in written(&mut client) {
+            server.read_hs(&flight).unwrap();
+        }
+        for flight in written(&mut server) {
+            client.read_hs(&flight).unwrap();
+        }
+        for flight in written(&mut client) {
+            server.read_hs(&flight).unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+
+        let tickets = written(&mut server).concat();
+        assert!(tickets.len() > 100_000);
+        let (mut at, mut message) = (0, 0);
+        let before = live();
+        while message < tickets.len() {
+            let header = &tickets[message..][..4];
+            message += 4 + u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+            let end = Ord::min(message + PART, tickets.len());
+            client
+                .read_hs(&tickets[at..end])
+                .unwrap();
+            at = end;
+            let held = live() - before;
+            assert!(held <= 8_192, "{name}: {held} B held after {at}");
+        }
+    }
+}
+
+/// All a QUIC connection has to send, what goes under each of its keys by
+/// itself.
+fn written<Data: SideData>(from: &mut quic::ConnectionCommon<Data>) -> Vec<Vec<u8>> {
+    let mut flights = Vec::new();
+    loop {
+        let mut flight = Vec::new();
+        let keys = from.write_hs(&mut flight);
+        if keys.is_none() && flight.is_empty() {
+            return flights;
+        }
+        flights.push(flight);
+    }
 }
 
 /// Each provider, with what a client that read everything may keep besides

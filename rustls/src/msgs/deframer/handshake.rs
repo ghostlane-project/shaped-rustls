@@ -108,6 +108,25 @@ impl HandshakeDeframer {
         }
     }
 
+    /// Stops counting what is in front of the first message that is still here, and returns how
+    /// much that is. The caller discards as much of the containing buffer.
+    ///
+    /// [`HandshakeIter`] gives the buffer up only behind a last message that is complete. A QUIC
+    /// peer can end everything it sends within a message, and there would never be one.
+    #[cfg(feature = "std")]
+    pub(crate) fn take_consumed(&mut self) -> usize {
+        let Some(first) = self.spans.first() else {
+            return 0;
+        };
+        let consumed = first.bounds.start;
+        for span in &mut self.spans {
+            span.bounds.start -= consumed;
+            span.bounds.end -= consumed;
+        }
+        self.outer_discard -= consumed;
+        consumed
+    }
+
     /// Coalesce the handshake portions of the given buffer,
     /// if needed.
     ///
@@ -391,6 +410,40 @@ mod tests {
         let locator = Locator::new(within);
         let discard = locator.locate(slice).end;
         hs.input_message(msg, &locator, discard);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn what_is_in_front_of_a_part_is_given_up() {
+        let mut hs = HandshakeDeframer::default();
+        assert_eq!(hs.take_consumed(), 0);
+
+        // Two messages, and the first bytes of a third.
+        let mut input = vec![0x21, 0, 0, 1, 0xa1, 0x22, 0, 0, 1, 0xa2, 0x23, 0];
+        add_bytes(&mut hs, &input, &input);
+        assert_eq!(hs.take_consumed(), 0);
+        assert_eq!(hs.iter(&input).next().unwrap().1, 0);
+        assert_eq!(hs.take_consumed(), 5);
+        input.drain(..5);
+        assert_eq!(
+            hs.iter(&input)
+                .next()
+                .unwrap()
+                .0
+                .payload,
+            [0x22, 0, 0, 1, 0xa2]
+        );
+        assert_eq!(hs.take_consumed(), 5);
+        input.drain(..5);
+        assert_eq!(hs.take_consumed(), 0);
+
+        input.extend([0, 1, 0xa3]);
+        add_bytes(&mut hs, &input[2..], &input);
+        hs.coalesce(&mut input).unwrap();
+        let (msg, discard) = hs.iter(&input).next().unwrap();
+        assert_eq!(msg.payload, [0x23, 0, 0, 1, 0xa3]);
+        assert_eq!(discard, input.len());
+        assert!(hs.is_aligned());
     }
 
     #[test]

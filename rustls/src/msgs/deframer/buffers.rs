@@ -367,6 +367,8 @@ impl DeframerVecBuffer {
     ///
     /// Return a `Range` saying where it went.
     pub(crate) fn extend(&mut self, bytes: &[u8]) -> Range<usize> {
+        self.compact();
+
         let len = bytes.len();
         let start = self.used;
         let end = start + len;
@@ -375,11 +377,7 @@ impl DeframerVecBuffer {
         }
         self.buf[start..end].copy_from_slice(bytes);
         self.used += len;
-        // Counted from the first byte that is pending, as in `filled()`.
-        Range {
-            start: start - self.discarded,
-            end: end - self.discarded,
-        }
+        Range { start, end }
     }
 }
 
@@ -564,6 +562,21 @@ mod tests {
         assert_eq!(buf.extend(b"third"), 6..11);
         assert_eq!(&buf.filled()[6..11], b"third");
         assert_eq!(buf.filled(), b"secondthird");
+    }
+
+    /// What a QUIC server sends after the handshake has no end, and each piece
+    /// may end within a message: only that part of one is kept.
+    #[test]
+    fn what_is_appended_behind_a_part_takes_the_place_of_what_was_discarded() {
+        let mut buf = DeframerVecBuffer::default();
+        buf.extend(&[0; 10]);
+        for piece in 1..1_000 {
+            let bytes = [piece as u8; 100];
+            assert_eq!(buf.extend(&bytes), 10..110);
+            buf.discard(100);
+            assert_eq!(buf.filled(), &bytes[..10]);
+            assert!(buf.capacity() <= 256, "{} after {piece}", buf.capacity());
+        }
     }
 
     #[test]
