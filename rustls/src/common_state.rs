@@ -1,11 +1,17 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::mem;
+#[cfg(feature = "std")]
+use std::io;
 
 use pki_types::CertificateDer;
 
 use crate::conn::PlaintextRoom;
 use crate::conn::kernel::KernelState;
 use crate::crypto::SupportedKxGroup;
+#[cfg(feature = "std")]
+use crate::crypto::cipher::{TAG_LEN, make_tls13_aad};
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{Error, InvalidMessage, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
@@ -16,6 +22,8 @@ use crate::msgs::codec::Codec;
 use crate::msgs::enums::{AlertLevel, KeyUpdateRequest};
 use crate::msgs::fragmenter::MessageFragmenter;
 use crate::msgs::handshake::{CertificateChain, HandshakeMessagePayload, ProtocolName};
+#[cfg(feature = "std")]
+use crate::msgs::message::HEADER_SIZE;
 use crate::msgs::message::{
     Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage, OutboundPlainMessage,
     PlainMessage,
@@ -549,6 +557,99 @@ impl CommonState {
             }
         } else {
             self.send_msg_encrypt(m.into());
+        }
+    }
+
+    /// Encrypts the records of `buffer[..len]` where they are, and writes them to `wr`.
+    ///
+    /// Returns how much of that was taken: see [`crate::ConnectionCommon::write_in_place()`].
+    #[cfg(feature = "std")]
+    pub(crate) fn write_in_place(
+        &mut self,
+        buffer: &mut [u8],
+        len: usize,
+        wr: &mut dyn io::Write,
+    ) -> io::Result<usize> {
+        /// How many records one write takes.
+        const MOST: usize = 16;
+        /// What stands behind the data of a record: its type, encrypted with it, and its tag.
+        const END: usize = 1 + TAG_LEN;
+        /// What stands between the data of two: the end of one and the header of the other.
+        const SEAM: usize = END + HEADER_SIZE;
+
+        let full = self.message_fragmenter.max_payload();
+        // The type of a record takes the byte behind its data. Without one there the last record
+        // is not taken.
+        let len = if len < buffer.len() {
+            len
+        } else {
+            buffer.len().saturating_sub(1) / full * full
+        };
+        let len = Ord::min(len, MOST * full);
+        let records = len / full + usize::from(len % full > 0);
+        if records == 0
+            || !self.may_send_application_data
+            || self.has_sent_close_notify
+            || !self.sendable_tls.is_empty()
+            || self.queued_key_update_message.is_some()
+            || !self
+                .record_layer
+                .encrypts_in_place(records)
+        {
+            return Ok(0);
+        }
+
+        let mut seams = [[0; SEAM]; MOST + 1];
+        for record in 0..records {
+            let start = record * full;
+            let end = Ord::min(start + full, len);
+            let behind = mem::replace(&mut buffer[end], ContentType::ApplicationData.into());
+            let content = &mut buffer[start..=end];
+            seams[record][END..].copy_from_slice(&make_tls13_aad(content.len() + TAG_LEN));
+            let tag = self
+                .record_layer
+                .encrypt_in_place(content);
+            seams[record + 1][0] = mem::replace(&mut buffer[end], behind);
+            seams[record + 1][1..END].copy_from_slice(&tag);
+        }
+
+        let mut parts = [io::IoSlice::new(&[]); 2 * MOST + 1];
+        for (record, data) in buffer[..len].chunks(full).enumerate() {
+            let before = if record == 0 { END } else { 0 };
+            parts[2 * record] = io::IoSlice::new(&seams[record][before..]);
+            parts[2 * record + 1] = io::IoSlice::new(data);
+        }
+        parts[2 * records] = io::IoSlice::new(&seams[records][..END]);
+        let parts = &parts[..=2 * records];
+
+        let written = wr.write_vectored(parts);
+        // A write that failed took nothing. What was encrypted has its sequence numbers all the
+        // same, so it is kept, as `write_tls()` keeps what it could not write.
+        let mut taken = *written.as_ref().unwrap_or(&0);
+        for part in parts.chunks(2) {
+            // In parts as long as a record, each of which is let go of once it is written.
+            let mut rest = Vec::new();
+            for part in part {
+                let of_this = Ord::min(taken, part.len());
+                taken -= of_this;
+                if of_this < part.len() && rest.is_empty() {
+                    rest.reserve_exact(full + SEAM);
+                }
+                rest.extend_from_slice(&part[of_this..]);
+            }
+            if !rest.is_empty() {
+                self.sendable_tls.append(rest);
+            }
+        }
+        match written {
+            // See `ChunkVecBuffer::write_to()`.
+            Ok(_) if taken > 0 => Err(io::Error::new(
+                io::ErrorKind::Other,
+                "illegal write_vectored return value",
+            )),
+            Ok(_) => Ok(len),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(len),
+            Err(error) => Err(error),
         }
     }
 

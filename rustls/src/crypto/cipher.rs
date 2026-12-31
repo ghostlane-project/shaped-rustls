@@ -157,7 +157,29 @@ pub trait MessageEncrypter: Send + Sync {
     /// Return the length of the ciphertext that results from encrypting plaintext of
     /// length `payload_len`
     fn encrypted_payload_len(&self, payload_len: usize) -> usize;
+
+    /// Whether [`encrypt_in_place()`](Self::encrypt_in_place) can be used.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    fn encrypts_in_place(&self) -> bool {
+        false
+    }
+
+    /// Encrypt the content of a TLS1.3 record of application data where it is, using the
+    /// sequence number `seq` as [`encrypt()`](Self::encrypt) does.
+    ///
+    /// `content` is the data and behind it the byte with its type. Returns the tag, which goes
+    /// behind that.
+    ///
+    /// This is an addition of the fork: upstream has no such function.
+    fn encrypt_in_place(&mut self, content: &mut [u8], seq: u64) -> Result<[u8; 16], Error> {
+        let _ = (content, seq);
+        Err(Error::EncryptError)
+    }
 }
+
+/// The length of the tag that [`MessageEncrypter::encrypt_in_place()`] returns.
+pub(crate) const TAG_LEN: usize = 16;
 
 impl dyn MessageEncrypter {
     pub(crate) fn invalid() -> Box<dyn MessageEncrypter> {

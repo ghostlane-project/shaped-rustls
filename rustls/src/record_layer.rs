@@ -1,6 +1,8 @@
 use alloc::boxed::Box;
 use core::cmp::min;
 
+#[cfg(feature = "std")]
+use crate::crypto::cipher::TAG_LEN;
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
 use crate::error::Error;
 use crate::log::trace;
@@ -115,6 +117,46 @@ impl RecordLayer {
         self.message_encrypter
             .encrypt(plain, seq)
             .unwrap()
+    }
+
+    /// Whether application data can be encrypted where it is, in this many records.
+    ///
+    /// Not close to the limit of the key: that is for [`Self::encrypt_outgoing()`] and what comes
+    /// before it.
+    #[cfg(feature = "std")]
+    pub(crate) fn encrypts_in_place(&self, records: usize) -> bool {
+        self.is_encrypting()
+            && self
+                .message_encrypter
+                .encrypts_in_place()
+            && self.pre_encrypt_action(records as u64) == PreEncryptAction::Nothing
+    }
+
+    /// Encrypt the content of a TLS1.3 record where it is, and return its tag.
+    ///
+    /// `content` is the data and behind it the byte with its type.
+    #[cfg(feature = "std")]
+    pub(crate) fn encrypt_in_place(&mut self, content: &mut [u8]) -> [u8; TAG_LEN] {
+        assert!(self.encrypts_in_place(0));
+        let seq = self.write_seq;
+        self.write_seq += 1;
+        self.message_encrypter
+            .encrypt_in_place(content, seq)
+            .unwrap()
+    }
+
+    /// Counts as if all but `left` of the records were encrypted that the key may, and returns the
+    /// number of the next.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn skip_to_last(&mut self, left: u64) -> u64 {
+        self.write_seq = self.write_seq_max - left;
+        self.write_seq
+    }
+
+    /// Has the next record that is received be this one.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn expect_record(&mut self, seq: u64) {
+        self.read_seq = seq;
     }
 
     /// Prepare to use the given `MessageEncrypter` for future message encryption.
