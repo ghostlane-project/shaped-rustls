@@ -976,10 +976,11 @@ impl<Data> ConnectionCommon<Data> {
     ///
     /// Returns zero where this cannot be done, with `buffer` as it was. The data is for the
     /// [`writer()`] then: before the handshake is over, while the connection has something to
-    /// write already, in TLS1.2, and when the key is to be replaced soon.
+    /// write already, in TLS1.2, when the key is to be replaced soon, and once the connection has
+    /// failed.
     ///
     /// A record needs a byte behind its data for a moment. Where `buffer` ends with the data its
-    /// last record is not taken. Neither are more than 16 at once.
+    /// last record is encrypted in a copy. No more than 16 records are taken at once.
     ///
     /// This is an addition of the fork: upstream has no such function.
     ///
@@ -991,7 +992,7 @@ impl<Data> ConnectionCommon<Data> {
         len: usize,
         wr: &mut dyn io::Write,
     ) -> Result<usize, io::Error> {
-        if !self.sendable_plaintext.is_empty() {
+        if self.core.state.is_err() || !self.sendable_plaintext.is_empty() {
             return Ok(0);
         }
         self.core

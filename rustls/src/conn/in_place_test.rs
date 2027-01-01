@@ -118,29 +118,90 @@ mod tests {
     }
 
     #[test]
-    fn a_buffer_that_ends_with_the_data_keeps_its_last_record() {
-        let (mut client, mut server) = handshake(&version::TLS13, None);
-        for (len, taken) in [
-            (0, 0),
-            (1, 0),
-            (FULL, 0),
-            (FULL + 1, FULL),
-            (3 * FULL, 2 * FULL),
-        ] {
-            let data = pattern(len);
-            let mut buffer = data.clone();
-            let mut wire = Wire::default();
-            let done = client.write_in_place(&mut buffer, len, &mut wire);
-            assert_eq!(done.unwrap(), taken, "{len}");
-            assert!(buffer[taken..] == data[taken..], "{len}");
-            assert!(receive(&mut server, &wire.bytes) == data[..taken]);
+    fn the_buffer_may_end_with_the_data() {
+        for suite in suites() {
+            let (mut client, mut server) = handshake(&version::TLS13, Some(suite));
+            for len in [0, 1, FULL - 1, FULL, FULL + 1, 3 * FULL, 16 * FULL] {
+                for room in [None, Some(0), Some(7), Some(len / 2 + 9), Some(len + 21)] {
+                    let data = pattern(len);
+                    let mut buffer = data.clone();
+                    let mut wire = Wire {
+                        room,
+                        ..Wire::default()
+                    };
+                    let taken = client.write_in_place(&mut buffer, len, &mut wire);
+                    assert_eq!(taken.unwrap(), len);
+                    // One write as well.
+                    assert_eq!(wire.writes, usize::from(len > 0));
+                    wire.bytes.extend(send(&mut client));
+                    assert_eq!(records(&wire.bytes), records_of(len));
+                    assert!(
+                        receive(&mut server, &wire.bytes) == data,
+                        "{suite:?} {len} {room:?}"
+                    );
+                }
+            }
         }
         // No more than its room, whatever is asked, and 16 records.
-        let mut buffer = pattern(20 * FULL);
+        let (mut client, mut server) = handshake(&version::TLS13, None);
+        for len in [100, 20 * FULL] {
+            let mut buffer = pattern(len);
+            let mut wire = Wire::default();
+            let taken = client.write_in_place(&mut buffer, usize::MAX, &mut wire);
+            let most = Ord::min(len, 16 * FULL);
+            assert_eq!(taken.unwrap(), most);
+            assert!(receive(&mut server, &wire.bytes) == pattern(len)[..most]);
+            assert!(buffer[most..] == pattern(len)[most..]);
+        }
+    }
+
+    #[test]
+    fn what_is_kept_takes_no_more_room_than_it_needs() {
+        let (mut client, mut server) = handshake(&version::TLS13, None);
+        for len in [1, 1000, FULL, 2 * FULL + 1] {
+            let all: usize = records_of(len).iter().sum();
+            for room in [0, 1, 5, len, all - 17, all - 1] {
+                let mut buffer = pattern(len + 1);
+                let mut wire = Wire {
+                    room: Some(room),
+                    ..Wire::default()
+                };
+                client
+                    .write_in_place(&mut buffer, len, &mut wire)
+                    .unwrap();
+                let kept = &client.core.common_state.sendable_tls;
+                assert_eq!(kept.len(), all - room);
+                assert_eq!(kept.capacity(), all - room, "{len} {room}");
+                wire.bytes.extend(send(&mut client));
+                assert!(receive(&mut server, &wire.bytes) == pattern(len));
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_that_has_failed_sends_no_more() {
+        let (mut client, mut server) = handshake(&version::TLS13, None);
+        server
+            .writer()
+            .write_all(b"hello")
+            .unwrap();
+        let mut bytes = send(&mut server);
+        *bytes.last_mut().unwrap() ^= 1;
+        client
+            .read_tls(&mut &bytes[..])
+            .unwrap();
+        client
+            .process_new_packets()
+            .unwrap_err();
+        // It says so to the other side.
+        assert!(!send(&mut client).is_empty());
+        let mut buffer = pattern(101);
         let mut wire = Wire::default();
-        let done = client.write_in_place(&mut buffer, usize::MAX, &mut wire);
-        assert_eq!(done.unwrap(), 16 * FULL);
-        assert!(receive(&mut server, &wire.bytes) == pattern(20 * FULL)[..16 * FULL]);
+        let taken = client.write_in_place(&mut buffer, 100, &mut wire);
+        assert_eq!(taken.unwrap(), 0);
+        assert!(buffer == pattern(101));
+        assert!(wire.bytes.is_empty());
+        assert!(client.writer().write(&buffer).is_err());
     }
 
     #[test]

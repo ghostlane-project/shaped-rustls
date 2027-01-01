@@ -578,14 +578,7 @@ impl CommonState {
         const SEAM: usize = END + HEADER_SIZE;
 
         let full = self.message_fragmenter.max_payload();
-        // The type of a record takes the byte behind its data. Without one there the last record
-        // is not taken.
-        let len = if len < buffer.len() {
-            len
-        } else {
-            buffer.len().saturating_sub(1) / full * full
-        };
-        let len = Ord::min(len, MOST * full);
+        let len = Ord::min(len, Ord::min(buffer.len(), MOST * full));
         let records = len / full + usize::from(len % full > 0);
         if records == 0
             || !self.may_send_application_data
@@ -599,47 +592,70 @@ impl CommonState {
             return Ok(0);
         }
 
+        // The type of a record takes the byte behind its data. Where the buffer has none the last
+        // record is encrypted in a copy of its data.
+        let in_buffer = if len < buffer.len() {
+            len
+        } else {
+            (len - 1) / full * full
+        };
+        let mut copy = Vec::new();
+        if in_buffer < len {
+            copy.reserve_exact(len - in_buffer + 1);
+            copy.extend_from_slice(&buffer[in_buffer..len]);
+            copy.push(0);
+        }
+
         let mut seams = [[0; SEAM]; MOST + 1];
         for record in 0..records {
             let start = record * full;
             let end = Ord::min(start + full, len);
-            let behind = mem::replace(&mut buffer[end], ContentType::ApplicationData.into());
-            let content = &mut buffer[start..=end];
+            let content = if end <= in_buffer {
+                &mut buffer[start..=end]
+            } else {
+                &mut copy[..]
+            };
+            let kind = content.len() - 1;
+            let behind = mem::replace(&mut content[kind], ContentType::ApplicationData.into());
             seams[record][END..].copy_from_slice(&make_tls13_aad(content.len() + TAG_LEN));
             let tag = self
                 .record_layer
                 .encrypt_in_place(content);
-            seams[record + 1][0] = mem::replace(&mut buffer[end], behind);
+            seams[record + 1][0] = mem::replace(&mut content[kind], behind);
             seams[record + 1][1..END].copy_from_slice(&tag);
         }
 
         let mut parts = [io::IoSlice::new(&[]); 2 * MOST + 1];
-        for (record, data) in buffer[..len].chunks(full).enumerate() {
+        let data = buffer[..in_buffer]
+            .chunks(full)
+            .chain((in_buffer < len).then(|| &copy[..len - in_buffer]));
+        for (record, data) in data.clone().enumerate() {
             let before = if record == 0 { END } else { 0 };
             parts[2 * record] = io::IoSlice::new(&seams[record][before..]);
             parts[2 * record + 1] = io::IoSlice::new(data);
         }
         parts[2 * records] = io::IoSlice::new(&seams[records][..END]);
-        let parts = &parts[..=2 * records];
 
-        let written = wr.write_vectored(parts);
+        let written = wr.write_vectored(&parts[..=2 * records]);
         // A write that failed took nothing. What was encrypted has its sequence numbers all the
-        // same, so it is kept, as `write_tls()` keeps what it could not write.
+        // same, so it is kept, as `write_tls()` keeps what it could not write: each record, or
+        // what is left of it, by itself, to be let go of once it is written.
         let mut taken = *written.as_ref().unwrap_or(&0);
-        for part in parts.chunks(2) {
-            // In parts as long as a record, each of which is let go of once it is written.
-            let mut rest = Vec::new();
-            for part in part {
-                let of_this = Ord::min(taken, part.len());
-                taken -= of_this;
-                if of_this < part.len() && rest.is_empty() {
-                    rest.reserve_exact(full + SEAM);
-                }
-                rest.extend_from_slice(&part[of_this..]);
+        for (record, data) in data.enumerate() {
+            let parts = [&seams[record][END..], data, &seams[record + 1][..END]];
+            let size = HEADER_SIZE + data.len() + END;
+            let mut of_this = Ord::min(taken, size);
+            taken -= of_this;
+            if of_this == size {
+                continue;
             }
-            if !rest.is_empty() {
-                self.sendable_tls.append(rest);
+            let mut rest = Vec::with_capacity(size - of_this);
+            for part in parts {
+                let of_part = Ord::min(of_this, part.len());
+                of_this -= of_part;
+                rest.extend_from_slice(&part[of_part..]);
             }
+            self.sendable_tls.append(rest);
         }
         match written {
             // See `ChunkVecBuffer::write_to()`.

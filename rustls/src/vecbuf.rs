@@ -59,6 +59,15 @@ impl ChunkVecBuffer {
             - self.prefix_used
     }
 
+    /// How much memory the chunks take.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.chunks
+            .iter()
+            .map(Vec::capacity)
+            .sum()
+    }
+
     /// For a proposed append of `len` bytes, how many
     /// bytes should we actually append to adhere to the
     /// currently set `limit`?
